@@ -20,6 +20,7 @@ from mace.modules import (
     LinearReadoutBlock,
     NonLinearReadoutBlock,
     RadialEmbeddingBlock,
+    ScaleShiftBlock
 )
 
 from graph_longrange.energy import GTOElectrostaticEnergy
@@ -603,6 +604,200 @@ class MACEQEq(torch.nn.Module):
             "dipole": total_dipole,
             "density_coefficients": batched_charges.unsqueeze(-1),
         }
+
+
+
+class ScaleShiftMACE(MACEQEq):
+    def __init__(
+        self,
+        atomic_inter_scale: float,
+        atomic_inter_shift: float,
+        **kwargs,
+    ):
+        super().__init__(**kwargs)
+        self.scale_shift = ScaleShiftBlock(
+            scale=atomic_inter_scale, shift=atomic_inter_shift
+        )
+
+    def forward(
+        self,
+        data: Dict[str, torch.Tensor],
+        training: bool = False,
+        compute_force: bool = True,
+        compute_virials: bool = False,
+        compute_stress: bool = False,
+        compute_displacement: bool = False,
+    ) -> Dict[str, torch.Tensor]:
+        if compute_displacement:
+            raise ValueError("MACEQEq does not support compute_displacement=True")
+
+        num_graphs = data["ptr"].numel() - 1
+        displacement = torch.zeros(
+            (num_graphs, 3, 3),
+            dtype=data["positions"].dtype,
+            device=data["positions"].device,
+        )
+        num_atoms_arange = torch.arange(
+            data["positions"].shape[0], device=data["positions"].device
+        )
+        node_heads = (
+            data["head"][data["batch"]]
+            if "head" in data
+            else torch.zeros_like(data["batch"])
+        )
+        if training:
+            for p in self.parameters():
+                p.requires_grad = True
+
+        positions = data["positions"]
+
+        if compute_force:
+            positions.requires_grad_(True)
+        else:
+            positions.requires_grad_(False)
+
+        node_e0 = self.atomic_energies_fn(data["node_attrs"])[
+            num_atoms_arange, node_heads
+        ]
+        e0 = scatter_sum(
+            src=node_e0, index=data["batch"], dim=-1, dim_size=num_graphs
+        )  # [n_graphs,]
+
+        # Embeddings
+        node_feats = self.node_embedding(data["node_attrs"])
+        vectors, lengths = get_edge_vectors_and_lengths(
+            positions=positions,
+            edge_index=data["edge_index"],
+            shifts=data["shifts"],
+        )
+        edge_attrs = self.spherical_harmonics(permute_to_e3nn_convention(vectors))
+        edge_feats, cutoff = self.radial_embedding(
+            lengths, data["node_attrs"], data["edge_index"], self.atomic_numbers
+        )
+
+        energies = [e0]
+        enegs_list = []
+        hardness_list = []
+        node_energies_list = []
+        if self.read_enegs:
+            enegs = data["enegs"]
+        else:
+            enegs = torch.zeros_like(data["enegs"], device=edge_attrs.device)
+        read_hardness = getattr(
+            self, "read_hardness", getattr(self, "read_hardnes", False)
+        )
+        if read_hardness:
+            hardness = data["hardness"]
+        else:
+            hardness = self.default_hardness * torch.ones_like(
+                data["hardness"], device=edge_attrs.device
+            )
+        for (
+            interaction,
+            product,
+            readout,
+            enegs_readout,
+            hardness_readout,
+        ) in zip(
+            self.interactions,
+            self.products,
+            self.readouts,
+            self.enegs_readouts,
+            self.hardness_readouts,
+        ):
+            node_feats, sc = interaction(
+                node_attrs=data["node_attrs"],
+                node_feats=node_feats,
+                edge_attrs=edge_attrs,
+                edge_feats=edge_feats,
+                edge_index=data["edge_index"],
+                cutoff=cutoff,
+            )
+            node_feats = product(
+                node_feats=node_feats,
+                sc=sc,
+                node_attrs=data["node_attrs"],
+            )
+            node_enegs = enegs_readout(node_feats).squeeze(-1)
+            enegs_list.append(node_enegs)
+
+            if self.train_hardness:
+                node_hardness = hardness_readout(node_feats).squeeze(-1)
+                hardness_list.append(node_hardness)
+            node_energies = readout(node_feats).squeeze(-1)  # [n_nodes, ]
+            node_energies_list.append(node_energies)
+        enegs_field = torch.sum(
+            data["positions"] * data["external_field"][data["batch"]], dim=1
+        )
+        node_inter_es = torch.sum(torch.stack(node_energies_list, dim=0), dim=0)
+        node_inter_es = self.scale_shift(node_inter_es, node_heads)
+        inter_e = scatter_sum(
+            node_inter_es, data["batch"], dim=-1, dim_size=num_graphs
+        )  # [n_graphs,]
+        energies.append(inter_e)
+        contributions = torch.stack(energies, dim=-1)
+        total_energy = torch.sum(contributions, dim=-1)  # [n_graphs, ]
+        stacked_enegs = torch.stack(enegs_list, dim=0)
+        enegs = enegs + torch.sum(stacked_enegs, dim=0)
+        # The convention on fields is that field is E = grad V.
+        enegs = enegs + enegs_field
+        if self.train_hardness:
+            stacked_hardness = torch.stack(hardness_list, dim=0)
+            hardness = hardness + torch.sum(stacked_hardness, dim=0)
+        batched_charges = self.QEq(enegs, hardness, data)
+        site_energy = torch.zeros_like(total_energy)
+        qchi = torch.multiply(batched_charges, enegs)
+        qnu = torch.multiply(torch.pow(batched_charges, 2), hardness)
+        site_energy += scatter_sum(qchi, data["batch"], dim=0, dim_size=num_graphs)
+        site_energy += 0.5 * scatter_sum(qnu, data["batch"], dim=0, dim_size=num_graphs)
+
+        cell = data["cell"].clone().view(-1, 3, 3)
+        rcell = 2 * pi * torch.linalg.inv_ex(cell.mT)[0]
+        volume = torch.linalg.det(cell.view(-1, 3, 3)).abs()
+        k_vectors, k_vectors_norms_squared, k_vectors_batch, k0_mask = (
+            compute_k_vectors_flat(
+                self.kspace_cutoff, cell.view(-1, 3, 3), rcell.view(-1, 3, 3)
+            )
+        )
+        electro_energy = self.coulomb_energy(
+            k_vectors=k_vectors,
+            k_norm2=k_vectors_norms_squared,
+            k_vector_batch=k_vectors_batch,
+            k0_mask=k0_mask,
+            source_feats=batched_charges.unsqueeze(-1),
+            node_positions=data["positions"],
+            batch=data["batch"],
+            volume=volume,
+            pbc=data["pbc"].view(-1, 3),
+        )
+        qeq_energy = site_energy + electro_energy
+        total_energy = total_energy + qeq_energy
+        _, total_dipole = compute_total_charge_dipole(
+            batched_charges.unsqueeze(-1),
+            data["positions"],
+            data["batch"],
+            num_graphs,
+        )
+        forces, _, _, _, _ = get_outputs(
+            energy=total_energy,
+            positions=positions,
+            displacement=displacement,
+            cell=data["cell"],
+            training=training,
+            compute_force=compute_force,
+            compute_virials=compute_virials,
+            compute_stress=compute_stress,
+        )
+        return {
+            "enegs": enegs,
+            "hardness": hardness,
+            "energy": total_energy,
+            "qeq_energy": qeq_energy,
+            "forces": forces,
+            "dipole": total_dipole,
+            "density_coefficients": batched_charges.unsqueeze(-1),
+        }
+
 
 
 autogradHardness = AutogradHardness
